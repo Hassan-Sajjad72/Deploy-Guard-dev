@@ -10,7 +10,7 @@ import { ProjectDatabaseTier, DatabaseTierProvider, DatabaseTierStatus } from ".
 import { ProjectEnvironmentCryptoService } from "./project-environment-crypto.service";
 import { ProjectEnvironmentVariable } from "./project-environment-variable.entity";
 import { CONTROL_PLANE_VERSION_MISMATCH, ControlPlaneCompatibilityError, GithubAppService } from "./github-app.service";
-import { GithubActionsOidcTrustService } from "./github-actions-oidc-trust.service";
+import { GithubActionsAwsAccessError, GithubActionsOidcTrustService, OIDC_AUTHORIZATION_STAGE } from "./github-actions-oidc-trust.service";
 import { GithubActionsAwsCapabilityService, WorkflowAwsCapabilityError } from "./github-actions-aws-capability.service";
 import { GithubActionsDispatchError, GithubActionsDispatchReceipt, GithubActionsService } from "./pipeline/github-actions.service";
 import { ProjectPipelineRun, PipelineRunStatus } from "./project-pipeline-run.entity";
@@ -31,7 +31,7 @@ import { githubActionsDestroyEvidenceFromValue } from "./github-actions-destroy-
 import { ProjectDeletionService } from "./project-deletion.service";
 import { deployguardOperationStagePresentation, githubActionsWorkflowStageRelevant, githubActionsWorkflowStepPresentation } from "./pipeline/github-actions-stage-presentation";
 import { ProjectDeployableService } from "./project-deployable-service.entity";
-import { classifyStructuredFailure, ExternalProvider, FailureOwner, terminalStructuredFailureMarker } from "./failure-ownership";
+import { classifyFailureCode, classifyStructuredFailure, ExternalProvider, FailureOwner, terminalStructuredFailureMarker } from "./failure-ownership";
 import { ProjectServiceRuntimeConfigRevision } from "./project-service-runtime-config-revision.entity";
 import { ProjectGenerationServiceRevision } from "./project-generation-service-revision.entity";
 import { requireApplicationEntrypointServiceId } from "./application-entrypoint";
@@ -406,7 +406,7 @@ export class RailpackDeploymentService {
       operation.currentStage = "caller_reconciliation";
       await this.runs.save(operation);
       const caller = await this.githubApp.ensureWorkflow(user.id, project.repositoryFullName, project.githubInstallationId);
-      operation.currentStage = "oidc_authorization";
+      operation.currentStage = OIDC_AUTHORIZATION_STAGE;
       await this.runs.save(operation);
       const oidcTrustSubjects = await this.githubApp.oidcTrustSubjects(user.id, project.repositoryFullName, project.githubInstallationId);
       await this.oidcTrust.ensureRepositoryAuthorized(project.repositoryFullName, oidcTrustSubjects);
@@ -598,9 +598,8 @@ export class RailpackDeploymentService {
         }
         const operationId = randomUUID();
         const attempt = await runs.count({ where: { projectId: project.id } }) + 1;
-        const destroyRoute = action === "destroy"
-          ? await manager.getRepository(ProjectEnvironmentRoute).findOne({ where: { projectId: project.id, environmentName } })
-          : null;
+        // A stale route (destroyed generation or previous account) yields no generation, so destroy fails closed.
+        const destroyRoute = action === "destroy" ? await this.currentAccountLiveRoute(project.id, environmentName, manager) : null;
         const operation = await runs.save(runs.create({
           id: operationId, projectId: project.id, triggeredByUserId: user.id, repositoryUrl: project.repositoryUrl, repositoryFullName: project.repositoryFullName,
           targetBranch: project.targetBranch, generationId: destroyRoute?.liveGenerationId || null, status: PipelineRunStatus.QUEUED,
@@ -916,6 +915,14 @@ export class RailpackDeploymentService {
   }
 
   private dispatchFailure(error: unknown, stage: string | null) {
+    if (error instanceof GithubActionsAwsAccessError) {
+      return {
+        stage: OIDC_AUTHORIZATION_STAGE,
+        message: error.message,
+        evidence: { classification: "aws_authorization", awsOperation: "iam:GetRole", awsErrorCode: error.awsErrorCode },
+        ownership: classifyFailureCode(error.authorizationRejected ? "DG_AWS_AUTHORIZATION_FAILED" : "DG_AWS_PROVIDER_FAILED", OIDC_AUTHORIZATION_STAGE, ""),
+      };
+    }
     if (error instanceof ManagedDatabaseReconciliationAdmissionError) {
       const reconciliation = error.safeEvidence();
       return {
@@ -1218,6 +1225,21 @@ export class RailpackDeploymentService {
   }
 
   /**
+   * A route proves live topology only while its generation is still LIVE and
+   * was provisioned in the configured AWS account.  A route left behind by a
+   * destroyed generation or a previous account must not select a direct ECS
+   * path; callers then fall back to the Terraform bootstrap path.
+   */
+  private async currentAccountLiveRoute(projectId: string, environmentName: string, manager: Pick<EntityManager, "getRepository"> = this.dataSource) {
+    const route = await manager.getRepository(ProjectEnvironmentRoute).findOne({ where: { projectId, environmentName } });
+    if (!route?.liveGenerationId) return null;
+    const generation = await manager.getRepository(ProjectDeploymentGeneration).findOne({ where: { id: route.liveGenerationId, projectId, environmentName, status: DeploymentGenerationStatus.LIVE } });
+    const account = /^arn:aws:iam::(\d{12}):/.exec(this.config.get<string>("DEPLOYGUARD_GITHUB_ACTIONS_ROLE_ARN") || "")?.[1];
+    const accounts = new Set(JSON.stringify(generation?.resourceManifest || {}).match(/(?<=arn:aws:[a-z0-9-]+:[a-z0-9-]*:)\d{12}|\d{12}(?=\.dkr\.ecr\.)/g));
+    return account && accounts.size === 1 && accounts.has(account) ? route : null;
+  }
+
+  /**
    * Direct ECS releases may replace an immutable task definition only when
    * Terraform has already established the exact service topology.  This is a
    * deliberately conservative gate: a missing/legacy release record or any
@@ -1225,7 +1247,7 @@ export class RailpackDeploymentService {
    */
   private async releaseOnlyRedeployEligible(projectId: string, environmentName: string, configuration: AdmittedDeploymentConfiguration, runtime: RailpackRuntimeConfiguration) {
     try {
-      const route = await this.dataSource.getRepository(ProjectEnvironmentRoute).findOne({ where: { projectId, environmentName } });
+      const route = await this.currentAccountLiveRoute(projectId, environmentName);
       if (!route?.liveGenerationId) return false;
       const live = await this.serviceRevisions.find({ where: { generationId: route.liveGenerationId } });
       if (live.length !== runtime.services.length || !live.length) return false;
@@ -1273,7 +1295,7 @@ export class RailpackDeploymentService {
   private async directEcsRollbackEligible(projectId: string, environmentName: string, target: RollbackTargetIdentity | null, runtime: RailpackRuntimeConfiguration) {
     try {
       if (!target || !runtime.services.length || runtime.services.some((service) => !/^arn:aws:ecs:[a-z0-9-]+:\d{12}:task-definition\/[A-Za-z0-9_-]+:\d+$/.test(String(service.rollbackTaskDefinitionArn || "")))) return false;
-      const route = await this.dataSource.getRepository(ProjectEnvironmentRoute).findOne({ where: { projectId, environmentName } });
+      const route = await this.currentAccountLiveRoute(projectId, environmentName);
       if (!route?.liveGenerationId) return false;
       const live = await this.serviceRevisions.find({ where: { generationId: route.liveGenerationId } });
       if (live.length !== runtime.services.length || !live.length) return false;

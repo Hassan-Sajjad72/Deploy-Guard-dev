@@ -50,14 +50,34 @@ export function failureRecoveryCommand(operation, canRetry = false) {
     : null;
 }
 
-function deploymentFailureCopy(phase, workflowRunId) {
-  if (!workflowRunId) return ["Deployment could not start", "DeployGuard could not start the build on GitHub Actions."];
+function deploymentFailureCopy(phase, currentState) {
+  const attempt = currentState?.latestAttempt;
+  if (!attempt?.workflowRunId) {
+    const stage = attempt?.failedStageLabel;
+    return ["Deployment did not start", `DeployGuard stopped before dispatching to GitHub Actions${stage ? ` at "${stage}"` : ""}. No workflow run was created.`];
+  }
   if (phase === "source") return ["Source preparation failed", "The deployment stopped before your app was built."];
   if (phase === "build") return ["Build failed", "Your app could not be built, so nothing was published."];
   if (phase === "deploy") return ["Deployment failed", "The new release could not be started on AWS."];
   if (phase === "verify") return ["Health check failed", "The new release started but did not pass its health check."];
   if (phase === "finalize") return ["Release could not be finalized", "The release ran, but its final evidence could not be recorded."];
   return ["Deployment failed", "The deployment did not complete."];
+}
+
+/**
+ * A LIVE state is the last verified release, not a fresh probe. Only a
+ * healthy AWS observation may be described as current runtime health.
+ */
+export function liveRuntimeAssurance(currentState) {
+  const health = currentState?.stateAuthority?.applicationHealth;
+  if (health?.status === "healthy" && health.observedAt) return { verified: true, observedAt: health.observedAt, text: "Runtime health was confirmed by a live AWS check." };
+  const promotedAt = currentState?.stableRelease?.promotedAt || null;
+  const unobserved = currentState?.stateAuthority?.runtime?.state === "unknown";
+  return {
+    verified: false,
+    observedAt: promotedAt,
+    text: `Last verified at release time. ${unobserved ? "A live AWS check could not confirm the runtime." : "Current runtime health has not been re-checked."}`,
+  };
 }
 
 export function overviewLifecycleCopy(currentState) {
@@ -74,8 +94,8 @@ export function overviewLifecycleCopy(currentState) {
       ? ["Destroy failed", "Some infrastructure may remain. Review what went wrong before retrying."]
       : operationType === "rollback"
         ? ["Rollback failed", "The previous release could not be restored. Review what went wrong before retrying."]
-        : deploymentFailureCopy(failedPhase, currentState?.latestAttempt?.workflowRunId),
-    LIVE: ["Live", "The current release passed its health check."],
+        : deploymentFailureCopy(failedPhase, currentState),
+    LIVE: ["Live", "The last verified release is marked live. Current runtime health has not been re-checked."],
     DESTROYING: ["Infrastructure is being destroyed", "Your app is being taken offline and its AWS resources removed."],
     DESTROYED: ["Infrastructure destroyed", "Deployment history is kept. You can deploy again at any time."],
     BLOCKED: ["Needs attention", "DeployGuard cannot safely continue until the reported issue is resolved."],
@@ -83,8 +103,10 @@ export function overviewLifecycleCopy(currentState) {
   const [title, fallbackMessage] = copy[state] || ["State unknown", "The current deployment state could not be determined."];
   const runtimeStillLive = canonicalState === "LIVE" && state === "FAILED";
   const message = runtimeStillLive
-    ? `${fallbackMessage} The previously verified release remains live.`
-    : fallbackMessage;
+    ? `${fallbackMessage} The previous release may still be available, but it has not been re-verified since this attempt.`
+    : state === "LIVE" && liveRuntimeAssurance(currentState).verified
+      ? "The current release passed its health check and a live AWS check confirmed it is running."
+      : fallbackMessage;
   return { title, message };
 }
 

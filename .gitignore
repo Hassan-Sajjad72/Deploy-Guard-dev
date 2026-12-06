@@ -316,3 +316,6 @@ no
 ecsFoundation-
 ecs_cluster_arn,
 serviceName,
+
+# downloaded AWS IAM credential exports
+*accessKeys*.csv

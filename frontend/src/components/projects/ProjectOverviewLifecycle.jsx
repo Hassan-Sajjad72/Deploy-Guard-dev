@@ -19,7 +19,7 @@ import {
   retryGithubActionsDeployment,
 } from "../../api/projectApi.js";
 import { deploymentPhasePresentation } from "../../utils/developerDeploymentPresentation.js";
-import { canonicalOverviewState, overviewFailureOwnershipLabel, overviewLifecycleActions, overviewLifecycleCopy } from "../../utils/overviewLifecyclePresentation.js";
+import { canonicalOverviewState, liveRuntimeAssurance, overviewFailureOwnershipLabel, overviewLifecycleActions, overviewLifecycleCopy } from "../../utils/overviewLifecyclePresentation.js";
 import { projectStateLabel, projectStateTone } from "../../utils/projectStatePresentation.js";
 import { formatDateTime } from "../../utils/time.js";
 import { productText } from "../../utils/productTerms.js";
@@ -170,7 +170,10 @@ export default function ProjectOverviewLifecycle({ canManage = false, currentSta
   }
 
   const statusSentence = (() => {
-    if (state === "LIVE") return "The current release passed its health check and is serving traffic.";
+    if (state === "LIVE") {
+      const assurance = liveRuntimeAssurance(currentState);
+      return <>{assurance.verified ? "The current release passed its health check and a live AWS check confirms it is running." : "This release passed its health check when it was deployed."} {assurance.text}{assurance.observedAt ? <> · <Time value={assurance.observedAt} /></> : null}</>;
+    }
     if (state === "DEPLOYING") return <>{currentState.progress?.label || copy.message}{authority.activeOperation?.startedAt ? <> · started <Time value={authority.activeOperation.startedAt} /></> : null}</>;
     if (state === "FAILED") return productText(diagnosis?.summary) || copy.message;
     if (state === "READY") return `Nothing has been deployed yet. Deploying builds ${branch || "the selected branch"} and starts it on AWS.`;
@@ -205,7 +208,7 @@ export default function ProjectOverviewLifecycle({ canManage = false, currentSta
       {state === "FAILED" ? <div className="actions"><Button icon="wrench" to={troubleshootPath}>See what went wrong</Button>{failureOwnershipLabel ? <span className="sr-only"> ({failureOwnershipLabel})</span> : null}</div> : null}
 
       {runtimeLive && latestOperationFailed ? <Callout actions={<Button size="sm" to={troubleshootPath}>See what went wrong</Button>} title={copy.title} tone="warning">
-        <p>{productText(diagnosis?.summary) || "The latest deployment did not complete."} Your previous release is still serving traffic.</p>
+        <p>{productText(diagnosis?.summary) || latest?.message || "The latest deployment did not complete."} {copy.message}</p>
       </Callout> : null}
 
       {error ? <ErrorState message={error} title="The action could not start" /> : null}

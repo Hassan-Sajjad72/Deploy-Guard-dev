@@ -17,7 +17,7 @@ import { ProjectsService } from "../projects.service";
 import { DeveloperProjectCurrentState, ProjectStateAuthority } from "./project-current-state.types";
 import { DeploymentGenerationStatus, ProjectDeploymentGeneration } from "../project-deployment-generation.entity";
 import { canonicalEnvironmentName } from "../canonical-environment";
-import { githubActionsFailureLifecyclePhase, githubActionsFailureMessage } from "../pipeline/github-actions-stage-presentation";
+import { deployguardOperationStagePresentation, githubActionsFailureLifecyclePhase, githubActionsFailureMessage } from "../pipeline/github-actions-stage-presentation";
 import { RailpackDeploymentService } from "../railpack-deployment.service";
 import { LiveRuntimeIdentityRecoveryService } from "./live-runtime-identity-recovery.service";
 import { resolveApplicationEntrypointServiceId, resolveProjectApplicationUrl } from "../application-entrypoint";
@@ -433,13 +433,15 @@ export class ProjectCurrentStateService {
       const dispatchFailed = latestMetadata.dispatchState === "failed" && !latest.githubWorkflowRunId;
       if (dispatchFailed) {
         const message = latest.errorMessage || "DeployGuard failed before a GitHub Actions run was created.";
+        const failedStage = String(latestMetadata.failedStage || latest.currentStage || "workflow_dispatch");
+        const failedStageLabel = deployguardOperationStagePresentation(failedStage, action).label;
         return {
           ...projected,
           developerState: "failed_application",
           developerAction: "deploy",
-          developerMessage: `Deployment could not start. ${message}`,
-          progress: { percentage: 0, phase: "source", label: "Dispatch failed" },
-          latestAttempt: { ...latestAttempt, status: "failed_application", outcome: "blocked", message },
+          developerMessage: `Deployment could not start. It failed at "${failedStageLabel}" before GitHub Actions dispatch; no workflow run was created. ${message}${stableRelease ? " The previous release may still be running, but it has not been re-verified." : ""}`,
+          progress: { percentage: 0, phase: "source", label: "Failed before dispatch" },
+          latestAttempt: { ...latestAttempt, status: "failed_application", outcome: "blocked", message, dispatchFailure: true, failedStage, failedStageLabel },
           stableRelease,
           stableUrl,
           applicationError: { category: "configuration", message },
@@ -663,12 +665,6 @@ export class ProjectCurrentStateService {
     const operationType = latest?.operationType || "deploy";
     const observedAt = latest?.occurredAt
       || null;
-    const observedMs = observedAt ? Date.parse(observedAt) : Number.NaN;
-    const freshness = !observedAt
-      ? "unavailable" as const
-      : Number.isFinite(observedMs) && Date.now() - observedMs <= 10 * 60 * 1_000
-        ? "current" as const
-        : "stale" as const;
     const failedDestroy = !isActive && operationType === "destroy" && latest?.outcome === "blocked";
     const activeDestroy = isActive && operationType === "destroy";
     const destroyed = projected.developerState === "destroyed";
@@ -684,6 +680,18 @@ export class ProjectCurrentStateService {
       && ["runtime", "deployment"].includes(String(projected.applicationError?.category || ""))
       && !authoritativeLiveRelease;
     const liveReleaseObservedAt = projected.stableRelease?.promotedAt || observedAt;
+    // Runtime evidence is only as fresh as the last release verification or a
+    // successful AWS observation; a newer failed attempt proves nothing about it.
+    const runtimeEvidenceAt = authoritativeLiveRelease
+      ? (runtimeObservation?.runtime === "present" ? runtimeObservation.observedAt : liveReleaseObservedAt)
+      : observedAt;
+    const runtimeEvidenceMs = runtimeEvidenceAt ? Date.parse(runtimeEvidenceAt) : Number.NaN;
+    const runtimeFreshness = !runtimeEvidenceAt
+      ? "unavailable" as const
+      : Number.isFinite(runtimeEvidenceMs) && Date.now() - runtimeEvidenceMs <= 10 * 60 * 1_000
+        ? "current" as const
+        : "stale" as const;
+    const liveRuntimeUnobserved = authoritativeLiveRelease && runtimeObservation?.runtime === "unknown" && !runtimeUnverifiedAfterDestroy;
     const infrastructureStatus = runtimeDeleted
       ? { exists: false, status: "destroyed" as const, source: runtimeRemovedByObservation ? "aws_observation" as const : "github_actions" as const }
       : runtimeUnverifiedAfterDestroy
@@ -736,6 +744,8 @@ export class ProjectCurrentStateService {
         ? { state: "removed", observedAt: runtimeObservation?.observedAt || observedAt, source: runtimeObservation ? "aws_observation" : "github_actions" }
         : runtimeUnverifiedAfterDestroy
           ? { state: "unknown", observedAt: runtimeObservation?.observedAt || null, source: "aws_observation" }
+          : liveRuntimeUnobserved
+            ? { state: "unknown", observedAt: runtimeObservation!.observedAt, source: "aws_observation" }
           : authoritativeLiveRelease
             ? { state: "present", observedAt: runtimeObservation?.observedAt || liveReleaseObservedAt, source: runtimeObservation ? "aws_observation" : "verified_release" }
             : { state: "not_deployed", observedAt: null, source: "unavailable" },
@@ -782,8 +792,8 @@ export class ProjectCurrentStateService {
           ? { available: false, status: "unavailable", reason: "Current AWS runtime evidence is unavailable." }
           : { available: false, status: "not_deployed", reason: "Monitoring is available only for an active live deployment." },
       reconciliation: {
-        lastReconciledAt: observedAt,
-        freshness,
+        lastReconciledAt: runtimeEvidenceAt,
+        freshness: runtimeFreshness,
         source: latest ? "github_actions" : "unavailable",
       },
     };
@@ -821,7 +831,7 @@ export class ProjectCurrentStateService {
       infrastructureEvidence: {
         source: authority.infrastructure.source,
         lastUpdatedAt: awsEvidence?.observedAt || observedAt,
-        freshness: awsEvidence ? "current" : freshness,
+        freshness: awsEvidence ? "current" : runtimeFreshness,
         region: typeof runtimeIdentity?.region === "string" ? runtimeIdentity.region : this.config.get<string>("AWS_REGION", "us-east-1"),
         executionEngine: "github_actions",
         resources: (["ECR", "ECS Fargate", "ALB"] as const).map((type) => ({

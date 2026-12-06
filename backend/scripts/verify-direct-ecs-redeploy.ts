@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { RailpackDeploymentService } from "../src/projects/railpack-deployment.service";
 import { RailpackRuntimeConfiguration } from "../src/projects/railpack-workflow-contract";
 import { DatabaseTierStatus } from "../src/projects/project-database-tier.entity";
+import { ProjectDeploymentGeneration } from "../src/projects/project-deployment-generation.entity";
 
 const projectId = "11111111-1111-4111-8111-111111111111";
 const operationId = "22222222-2222-4222-8222-222222222222";
@@ -104,7 +105,9 @@ rmSync(inactive.directory, { recursive: true, force: true });
 void (async () => {
 const candidate = Object.create(RailpackDeploymentService.prototype) as any;
 const liveRevision = { serviceId, serviceName: "API", serviceDirectory: "backend", runtimeConfigRevisionId: "55555555-5555-4555-8555-555555555555", runtimeIdentity: { servicePort: 8000 } };
-candidate.dataSource = { getRepository: () => ({ findOne: async () => ({ liveGenerationId: "66666666-6666-4666-8666-666666666666" }) }) };
+let liveGeneration: unknown = { resourceManifest: { services: [{ albArn: "arn:aws:elasticloadbalancing:us-east-1:123456789012:loadbalancer/app/dg/1", image: "123456789012.dkr.ecr.us-east-1.amazonaws.com/dg@sha256:1" }] } };
+candidate.config = { get: () => "arn:aws:iam::123456789012:role/DeployGuardGitHubActions" };
+candidate.dataSource = { getRepository: (entity: unknown) => ({ findOne: async () => entity === ProjectDeploymentGeneration ? liveGeneration : { liveGenerationId: "66666666-6666-4666-8666-666666666666" } }) };
 candidate.serviceRevisions = { find: async () => [liveRevision] };
 candidate.runtimeConfigRevisions = { find: async () => [{ id: liveRevision.runtimeConfigRevisionId, databaseConfiguration: { attached: true, engine: "mysql", aliases, urlScheme: "mysql" } }] };
 const configuration: any = { managedDatabase: { status: DatabaseTierStatus.READY, activeGenerationId: "66666666-6666-4666-8666-666666666666", attachedServiceId: serviceId, engine: "mysql" } };
@@ -113,6 +116,10 @@ const changedPort: any = structuredClone(runtime); changedPort.services[0].servi
 assert.equal(await candidate.releaseOnlyRedeployEligible(projectId, "dev", configuration, changedPort), false, "a port/topology change must retain Terraform fallback");
 const staleDatabase: any = { ...configuration, managedDatabase: { ...configuration.managedDatabase, activeGenerationId: "77777777-7777-4777-8777-777777777777" } };
 assert.equal(await candidate.releaseOnlyRedeployEligible(projectId, "dev", staleDatabase, runtime), false, "a database not owned by the live generation must retain Terraform fallback");
+liveGeneration = null;
+assert.equal(await candidate.releaseOnlyRedeployEligible(projectId, "dev", configuration, runtime), false, "a route whose generation is no longer LIVE (destroyed) must retain Terraform fallback");
+liveGeneration = { resourceManifest: { services: [{ albArn: "arn:aws:elasticloadbalancing:us-east-1:999999999298:loadbalancer/app/dg/1" }] } };
+assert.equal(await candidate.releaseOnlyRedeployEligible(projectId, "dev", configuration, runtime), false, "a route provisioned in a previous AWS account must retain Terraform fallback");
 
-console.log("DIRECT_ECS_REDEPLOY=PASS REGISTER_UPDATE_VERIFY_EVIDENCE=1 TERRAFORM_FALLBACK_DEPLOY_ACTIVATION=1 TERRAFORM_FALLBACK_ROLLBACK_ACTIVATION=1 TOPOLOGY_FALLBACK=1 ACTIVE_TASK_DEFINITION_GATE=1 DATABASE_GENERATION_GATE=1");
+console.log("DIRECT_ECS_REDEPLOY=PASS REGISTER_UPDATE_VERIFY_EVIDENCE=1 TERRAFORM_FALLBACK_DEPLOY_ACTIVATION=1 TERRAFORM_FALLBACK_ROLLBACK_ACTIVATION=1 TOPOLOGY_FALLBACK=1 ACTIVE_TASK_DEFINITION_GATE=1 DATABASE_GENERATION_GATE=1 STALE_ROUTE_FALLBACK=1");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

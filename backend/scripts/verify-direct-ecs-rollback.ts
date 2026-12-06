@@ -7,6 +7,7 @@ import { spawnSync } from "node:child_process";
 import { RailpackDeploymentService } from "../src/projects/railpack-deployment.service";
 import { RailpackRuntimeConfiguration } from "../src/projects/railpack-workflow-contract";
 import { ProjectEnvironmentRoute } from "../src/projects/project-environment-route.entity";
+import { ProjectDeploymentGeneration } from "../src/projects/project-deployment-generation.entity";
 import { DatabaseTierStatus, ProjectDatabaseTier } from "../src/projects/project-database-tier.entity";
 
 const projectId = "11111111-1111-4111-8111-111111111111";
@@ -92,7 +93,9 @@ void (async () => {
   const current = { serviceId, serviceName: "API", serviceDirectory: "backend", runtimeConfigRevisionId: currentRevisionId, runtimeIdentity: { servicePort: 8000 } };
   const tier = { status: DatabaseTierStatus.READY, activeGenerationId: liveGenerationId, attachedServiceId: serviceId, engine: "mysql" };
   const candidate = Object.create(RailpackDeploymentService.prototype) as any;
-  candidate.dataSource = { getRepository: (entity: unknown) => ({ findOne: async () => entity === ProjectEnvironmentRoute ? { liveGenerationId } : entity === ProjectDatabaseTier ? tier : null }) };
+  let liveGeneration: unknown = { resourceManifest: { services: [{ taskDefinitionArn: historicalTaskDefinition }] } };
+  candidate.config = { get: () => "arn:aws:iam::123456789012:role/DeployGuardGitHubActions" };
+  candidate.dataSource = { getRepository: (entity: unknown) => ({ findOne: async () => entity === ProjectEnvironmentRoute ? { liveGenerationId } : entity === ProjectDeploymentGeneration ? liveGeneration : entity === ProjectDatabaseTier ? tier : null }) };
   candidate.serviceRevisions = { find: async () => [current] };
   candidate.runtimeConfigRevisions = { find: async () => [{ id: currentRevisionId, databaseConfiguration: { attached: true, engine: "mysql", aliases, urlScheme: "mysql", secretVersionId: databaseSecretVersion } }] };
   assert.equal(await candidate.directEcsRollbackEligible(projectId, "dev", target, runtime), true, "sealed target and compatible LIVE topology may use direct ECS rollback");
@@ -101,5 +104,9 @@ void (async () => {
   const legacyTarget = structuredClone(target); delete legacyTarget.services[0].taskDefinitionArn;
   const legacyRuntime = structuredClone(runtime); delete legacyRuntime.services[0].rollbackTaskDefinitionArn;
   assert.equal(await candidate.directEcsRollbackEligible(projectId, "dev", legacyTarget, legacyRuntime), false, "legacy rollback evidence without an ECS revision retains Terraform fallback");
-  console.log("DIRECT_ECS_ROLLBACK=PASS EXACT_TASK_DEFINITION=1 NO_REGISTRATION=1 DATABASE_SECRET_BOUNDARY=1 TERRAFORM_FALLBACK=1");
+  liveGeneration = null;
+  assert.equal(await candidate.directEcsRollbackEligible(projectId, "dev", target, runtime), false, "a route whose generation is no longer LIVE (destroyed) retains Terraform rollback fallback");
+  liveGeneration = { resourceManifest: { services: [{ taskDefinitionArn: "arn:aws:ecs:us-east-1:999999999298:task-definition/dg-api:3" }] } };
+  assert.equal(await candidate.directEcsRollbackEligible(projectId, "dev", target, runtime), false, "a route provisioned in a previous AWS account retains Terraform rollback fallback");
+  console.log("DIRECT_ECS_ROLLBACK=PASS EXACT_TASK_DEFINITION=1 NO_REGISTRATION=1 DATABASE_SECRET_BOUNDARY=1 TERRAFORM_FALLBACK=1 STALE_ROUTE_FALLBACK=1");
 })().catch((error) => { console.error(error); process.exitCode = 1; });

@@ -1,4 +1,4 @@
-import { Injectable, ServiceUnavailableException } from "@nestjs/common";
+import { Injectable, Logger, ServiceUnavailableException } from "@nestjs/common";
 import { ConfigService } from "@nestjs/config";
 import { GetRoleCommand, IAMClient, UpdateAssumeRolePolicyCommand } from "@aws-sdk/client-iam";
 
@@ -11,6 +11,19 @@ export type TrustStatement = {
 
 export type TrustPolicy = { Version?: string; Statement?: TrustStatement | TrustStatement[] };
 
+export const OIDC_AUTHORIZATION_STAGE = "oidc_authorization";
+// AWS rejected DeployGuard's own credentials/role, as opposed to a transient or unrelated IAM failure.
+const AWS_AUTHORIZATION_ERROR_CODES = new Set(["InvalidClientTokenId", "UnrecognizedClientException", "ExpiredToken", "ExpiredTokenException", "SignatureDoesNotMatch", "AccessDenied", "AccessDeniedException", "AuthFailure", "InvalidIdentityToken"]);
+
+/** Platform AWS access failed before dispatch. Carries only the AWS error name, never its message. */
+export class GithubActionsAwsAccessError extends ServiceUnavailableException {
+  constructor(readonly awsErrorCode: string) {
+    super(`DeployGuard could not authorize this repository with AWS (IAM ${AWS_AUTHORIZATION_ERROR_CODES.has(awsErrorCode) ? `rejected the platform AWS credentials or role access: ${awsErrorCode}` : `error: ${awsErrorCode}`}). This is a platform configuration defect; no application credential or project setting is required.`);
+  }
+  get authorizationRejected() { return AWS_AUTHORIZATION_ERROR_CODES.has(this.awsErrorCode); }
+}
+
+const redact = (text: string) => text.replace(/\b(?:AKIA|ASIA)[A-Z0-9]{16}\b/g, "[REDACTED_AWS_KEY_ID]").replace(/(secret|token|signature)[=:]\s*\S+/gi, "$1=[REDACTED]").slice(0, 500);
 const values = (value: string | string[] | undefined) => Array.isArray(value) ? value : value ? [value] : [];
 const githubOidcStatement = (policy: TrustPolicy) => {
   const statements = Array.isArray(policy.Statement) ? policy.Statement : policy.Statement ? [policy.Statement] : [];
@@ -66,6 +79,7 @@ export function githubTrustUpdateRequired(policy: TrustPolicy, trustSubjects: st
 
 @Injectable()
 export class GithubActionsOidcTrustService {
+  private readonly logger = new Logger(GithubActionsOidcTrustService.name);
   private readonly inFlight = new Map<string, Promise<void>>();
 
   constructor(private readonly config: ConfigService) {}
@@ -110,8 +124,11 @@ export class GithubActionsOidcTrustService {
 
       const verified = this.policy((await client.send(new GetRoleCommand({ RoleName: roleName }))).Role?.AssumeRolePolicyDocument);
       if (!trustSubjects.every((trustSubject) => githubTrustIncludesSubject(verified, trustSubject))) throw new Error("OIDC trust verification failed");
-    } catch {
-      throw this.platformConfigurationError();
+    } catch (error) {
+      this.logger.error(redact(`GitHub OIDC trust authorization failed for role ${roleName}: ${error instanceof Error ? `${error.name}: ${error.message}` : String(error)}`));
+      // Only SDK service errors (they carry $metadata) have a trustworthy, bounded error name.
+      const code = error instanceof Error && "$metadata" in error && /^[A-Za-z0-9]{1,64}$/.test(error.name) ? error.name : null;
+      throw code ? new GithubActionsAwsAccessError(code) : this.platformConfigurationError();
     } finally {
       client.destroy();
     }

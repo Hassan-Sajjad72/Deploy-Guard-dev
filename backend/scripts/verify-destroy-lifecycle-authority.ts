@@ -6,6 +6,7 @@ import { LogSanitizerService } from "../src/observability/log-sanitizer.service"
 import { PipelineRunStatus } from "../src/projects/project-pipeline-run.entity";
 import { ProjectCurrentStateService } from "../src/projects/current-state/project-current-state.service";
 import { RailpackDeploymentService } from "../src/projects/railpack-deployment.service";
+import { ProjectEnvironmentRoute } from "../src/projects/project-environment-route.entity";
 
 const projectId = "122a34a1-5d28-4f39-bb51-28379671fdb4";
 const generationId = "7fcf0947-d66e-4d79-9cfc-9879d0022548";
@@ -240,6 +241,24 @@ function verifyDestroyPipelinePresentation() {
   assert.doesNotMatch(presented.stageLabel, /materialize_release_runtime/);
 }
 
+async function verifyDestroyIgnoresStaleRoute() {
+  const service = Object.create(RailpackDeploymentService.prototype) as any;
+  service.config = { get: () => "arn:aws:iam::123456789012:role/DeployGuardGitHubActions" };
+  service.dataSource = { getRepository: () => { throw new Error("destroy admission must read the route inside its transaction"); } };
+  const route = { projectId, environmentName: "dev", liveGenerationId: generationId };
+  let generation: unknown = null;
+  const manager = { getRepository: (entity: any) => ({ findOne: async () => entity === ProjectEnvironmentRoute ? route : generation }) };
+  const live = (account: string) => ({ resourceManifest: { services: [{ ecsServiceArn: `arn:aws:ecs:us-east-1:${account}:service/dg/app` }] } });
+  assert.equal(await service.currentAccountLiveRoute(projectId, "dev", manager), null, "a route whose generation is no longer LIVE never becomes a destroy target");
+  generation = live("999999999298");
+  assert.equal(await service.currentAccountLiveRoute(projectId, "dev", manager), null, "a route from a previous AWS account never becomes a destroy target");
+  generation = live("123456789012");
+  assert.equal(await service.currentAccountLiveRoute(projectId, "dev", manager), route, "a LIVE route in the configured account remains the destroy target");
+  const source = readFileSync(join(__dirname, "../src/projects/railpack-deployment.service.ts"), "utf8");
+  assert.match(source, /const destroyRoute = action === "destroy" \? await this\.currentAccountLiveRoute\(project\.id, environmentName, manager\)/, "destroy admission binds its generation through the account-validated route");
+  await assert.rejects(service.authoritativeDestroyRelease(project, "dev", null), /authoritative verified deployed release/, "a rejected stale route fails destroy closed before dispatch");
+}
+
 function verifySharedPageAuthority() {
   const root = join(__dirname, "..", "..");
   const files = [
@@ -260,6 +279,7 @@ void (async () => {
   await verifyAttemptFourContractFailureConverges();
   await verifyDestroyTargetsDeployedRelease();
   await verifyRollbackUnsafeReleaseRemainsDestroyable();
+  await verifyDestroyIgnoresStaleRoute();
   verifyDestroyPipelinePresentation();
   verifySharedPageAuthority();
   console.log("DESTROY_LIFECYCLE_AUTHORITY=PASS");

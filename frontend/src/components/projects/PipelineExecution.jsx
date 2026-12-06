@@ -110,12 +110,12 @@ export default function PipelineExecution({ currentState, operations = [], proje
           <Status active={running} className="status-lg" tone={result.tone}>{result.label}</Status>
           <h2 className="sr-only" id="latest-attempt-title">Latest attempt</h2>
           <p className="latest-run-identity">{operationTypeLabel(latest)} · attempt {latest.attempt} · <span className="mono">{shortSha(latest.commitSha || currentState?.commit)}</span>{currentState?.branch ? <> · {currentState.branch}</> : null}</p>
-          <p className="muted latest-run-time">Started <Time value={latest.createdAt} />{elapsed ? <> · {running ? "running for" : "took"} {elapsed}</> : null}</p>
+          <p className="muted latest-run-time">Started <Time value={latest.createdAt} />{elapsed ? <> · {running ? "running for" : latest.dispatchFailure ? "stopped before dispatch after" : "took"} {elapsed}</> : null}</p>
         </div>
         {latest.workflowUrl ? <Button external href={latest.workflowUrl} size="sm">View run on GitHub</Button> : null}
       </header>
 
-      {isFailed(latest) ? <p className="latest-run-note"><strong>{latest.dispatchFailure ? "The run never started." : `Failed during ${productText(latest.failedStageLabel || latest.stageLabel) || "a stage"}.`}</strong><Link className="link" to={`/projects/${projectId}/troubleshooting?operation=${latest.id}`}>See what went wrong</Link></p> : null}
+      {isFailed(latest) ? <p className="latest-run-note"><strong>{latest.dispatchFailure ? `The run never started. DeployGuard stopped before dispatching to GitHub Actions${latest.failedStageLabel ? ` at ${productText(latest.failedStageLabel)}` : ""}.` : `Failed during ${productText(latest.failedStageLabel || latest.stageLabel) || "a stage"}.`}</strong><Link className="link" to={`/projects/${projectId}/troubleshooting?operation=${latest.id}`}>See what went wrong</Link></p> : null}
 
       <div className="latest-run-stages">
         {latest.dispatchFailure ? <p className="muted">GitHub Actions did not create a run, so there are no stages to show.</p>
@@ -148,7 +148,7 @@ export default function PipelineExecution({ currentState, operations = [], proje
             <td data-label="Attempt" className="num">{operation.attempt}</td>
             <td data-label="Commit"><span className="mono" title={operation.commitSha || ""}>{shortSha(operation.commitSha)}</span></td>
             <td data-label="Started"><Time value={operation.createdAt} /></td>
-            <td data-label="Duration" className="num">{formatElapsed(operation.createdAt, operationEnd(operation)) || "—"}</td>
+            <td data-label="Duration" className="num">{formatElapsed(operation.createdAt, operationEnd(operation)) || "—"}{operation.dispatchFailure ? <span className="cell-sub">Before dispatch</span> : null}</td>
             <td className="cell-end" data-label=""><Button onClick={() => setDetails(operation)} size="sm" tone="ghost">Details</Button></td>
           </tr>;
         })}</tbody>

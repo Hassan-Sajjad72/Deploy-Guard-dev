@@ -1,6 +1,6 @@
 import { strict as assert } from "node:assert";
 import { readFileSync } from "node:fs";
-import { canonicalOverviewState, failureRecoveryCommand, overviewFailureOwnershipLabel, overviewLifecycleActions, overviewLifecycleCopy } from "../src/utils/overviewLifecyclePresentation.js";
+import { canonicalOverviewState, failureRecoveryCommand, liveRuntimeAssurance, overviewFailureOwnershipLabel, overviewLifecycleActions, overviewLifecycleCopy } from "../src/utils/overviewLifecyclePresentation.js";
 import { projectStatePresentation } from "../src/utils/projectStatePresentation.js";
 import { deploymentPhasePresentation } from "../src/utils/developerDeploymentPresentation.js";
 
@@ -97,7 +97,7 @@ const failedDestroyWithStableRuntime = {
 assert.equal(projectStatePresentation(failedDestroyWithStableRuntime).state, "LIVE", "runtime truth remains LIVE");
 assert.equal(projectStatePresentation(failedDestroyWithStableRuntime).active, false);
 assert.equal(overviewLifecycleCopy(failedDestroyWithStableRuntime).title, "Destroy failed");
-assert.match(overviewLifecycleCopy(failedDestroyWithStableRuntime).message, /remains live/i);
+assert.match(overviewLifecycleCopy(failedDestroyWithStableRuntime).message, /may still be available.*not been re-verified/i, "a failed attempt never asserts the previous release is verified live");
 assert.deepEqual(overviewLifecycleActions(failedDestroyWithStableRuntime, true), [
   { kind: "link", target: "pipeline", label: "View deployments" },
   { kind: "command", command: "retry", label: "Retry destroy" },
@@ -169,3 +169,40 @@ assert.match(designSystem, /aria-labelledby=\{labelledBy\} aria-modal="true"[\s\
 assert.match(designSystem, /createPortal\(<div className="overlay"[\s\S]*document\.body\)/, "shared modal escapes transformed page containing blocks through a body portal");
 assert.match(designSystem, /createPortal\(<div className="overlay overlay-drawer"[\s\S]*document\.body\)/, "shared drawer escapes transformed page containing blocks through a body portal");
 console.log("Overview canonical lifecycle action and responsive presentation verification passed.");
+
+// Preflight failure beside a historical LIVE release: October health must not read as current health.
+const preflightBesideLive = {
+  developerState: "failed_application",
+  stableUrl: "https://example.test",
+  stableRelease: { promotedAt: "2026-10-26T04:17:28.000Z", rollbackAvailable: false },
+  latestAttempt: { operationType: "deploy", workflowRunId: null, dispatchFailure: true, failedStageLabel: "Authorize AWS Access" },
+  canRetry: true,
+  stateAuthority: {
+    state: "LIVE",
+    activeOperation: null,
+    latestCompletedOperation: { type: "deploy", outcome: "failed" },
+    applicationHealth: { status: "unavailable", source: "unavailable", observedAt: null },
+    runtime: { state: "present", observedAt: "2026-10-26T04:17:28.000Z", source: "verified_release" },
+  },
+};
+const preflightCopy = overviewLifecycleCopy(preflightBesideLive);
+assert.equal(preflightCopy.title, "Deployment did not start", "a preflight failure is named as not started");
+assert.match(preflightCopy.message, /before dispatching to GitHub Actions at "Authorize AWS Access"/);
+assert.match(preflightCopy.message, /No workflow run was created/);
+assert.match(preflightCopy.message, /previous release may still be available, but it has not been re-verified/i);
+assert.doesNotMatch(preflightCopy.message, /passed its health check|serving traffic/i);
+const unprobed = liveRuntimeAssurance(preflightBesideLive);
+assert.equal(unprobed.verified, false, "no healthy AWS observation means health is not verified");
+assert.match(unprobed.text, /has not been re-checked/);
+assert.equal(unprobed.observedAt, "2026-10-26T04:17:28.000Z", "the shown timestamp is the release verification time");
+const failedProbe = liveRuntimeAssurance({ ...preflightBesideLive, stateAuthority: { ...preflightBesideLive.stateAuthority, runtime: { state: "unknown", observedAt: "2026-12-03T07:00:00.000Z", source: "aws_observation" } } });
+assert.equal(failedProbe.verified, false);
+assert.match(failedProbe.text, /could not confirm the runtime/);
+const probed = liveRuntimeAssurance({ stateAuthority: { applicationHealth: { status: "healthy", source: "aws_observation", observedAt: "2026-12-03T08:00:00.000Z" } } });
+assert.equal(probed.verified, true);
+assert.equal(probed.observedAt, "2026-12-03T08:00:00.000Z");
+assert.doesNotMatch(lifecycle, /passed its health check and is serving traffic\.["`]/, "Overview never claims current traffic from release history alone");
+const pipeline = readFileSync(new URL("../src/components/projects/PipelineExecution.jsx", import.meta.url), "utf8");
+assert.match(pipeline, /stopped before dispatch after/, "a pre-dispatch failure is not timed as a deployment");
+assert.match(pipeline, /Before dispatch/, "history labels the phase a pre-dispatch duration covers");
+console.log("Preflight failure and runtime-health freshness presentation verified.");

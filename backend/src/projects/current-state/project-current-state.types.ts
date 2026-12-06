@@ -213,6 +213,10 @@ export type DeveloperProjectCurrentState = {
     startedAt?: string | null;
     completedAt?: string | null;
     failureOwner?: FailureOwner | null;
+    /** True when the attempt failed in DeployGuard preflight, before any GitHub Actions run existed. */
+    dispatchFailure?: boolean;
+    failedStage?: string | null;
+    failedStageLabel?: string | null;
     diagnosis?: DeploymentFailureDiagnostic | null;
     workflowStages?: Array<{ key: string; status: "passed" | "failed" | "running" | "skipped" }>;
   } | null;
