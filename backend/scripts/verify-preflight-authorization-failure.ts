@@ -9,7 +9,8 @@ import { deployguardOperationStagePresentation, githubActionsFailureLifecyclePha
 import { PipelineRunStatus } from "../src/projects/project-pipeline-run.entity";
 
 const subjects = ["repo:example@1/application@2:*", "repo:example/application:*"];
-const secretKeyId = "AKIAABCDEFGHIJKLMNOP";
+// AWS's documented example key: matches the redaction pattern, and secret scanners recognise it as a placeholder.
+const secretKeyId = "AKIAIOSFODNN7EXAMPLE";
 
 async function oidcFailure(error: Error) {
   const logged: string[] = [];
